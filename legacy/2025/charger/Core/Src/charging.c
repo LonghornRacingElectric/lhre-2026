@@ -6,6 +6,7 @@
 #include "charging.h"
 
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 #include "can.h"
 #include "led.h"
@@ -46,8 +47,8 @@ static uint8_t  cmd_imd_led    = 0;
 static uint8_t  cmd_bms_led    = 0;
 
 // ---- State from Elcon status (0x18FF50E5) ----------------------------------
-static float    elcon_voltage_V = 0.0f;
-static float    elcon_current_A = 0.0f;
+static uint16_t elcon_voltage_deci_V = 0;
+static uint16_t elcon_current_deci_A = 0;
 static uint8_t  elcon_status    = 0xFF; // 0x00 = charging normally
 
 // ---- Error flags (read by main.c for LED blinking) -------------------------
@@ -72,6 +73,7 @@ void charging_init(int a)
         .FilterMaskIdLow      = 0x0000,
         .FilterFIFOAssignment = CAN_RX_FIFO1,
         .FilterActivation     = ENABLE,
+        .SlaveStartFilterBank = 14, // CAN1: banks 0-13; CAN2: banks 14-27
     };
     if (HAL_CAN_ConfigFilter(hvc_bus, &hvc_filter) != HAL_OK) {
         Error_Handler();
@@ -88,6 +90,7 @@ void charging_init(int a)
         .FilterMaskIdLow      = (0x1FFFFFFF <<  3) & 0xFFF8,
         .FilterFIFOAssignment = CAN_RX_FIFO0,
         .FilterActivation     = ENABLE,
+        .SlaveStartFilterBank = 14,
     };
     if (HAL_CAN_ConfigFilter(elcon, &elcon_filter) != HAL_OK) {
         Error_Handler();
@@ -153,15 +156,16 @@ static void recv_elcon_status(void)
 
     while (HAL_CAN_GetRxFifoFillLevel(elcon, CAN_RX_FIFO0) > 0) {
         if (HAL_CAN_GetRxMessage(elcon, CAN_RX_FIFO0, &hdr, data) != HAL_OK) continue;
-        if (hdr.ExtId != ELCON_STATUS_ID) continue;
+        if (hdr.IDE != CAN_ID_EXT || hdr.RTR != CAN_RTR_DATA ||
+            hdr.ExtId != ELCON_STATUS_ID || hdr.DLC < 5) continue;
 
         // Elcon status (big-endian, 0.1 V / 0.1 A):
         // [0-1] output voltage, [2-3] output current, [4] status flags
         // Status byte: 0x00 = charging normally; any set bit = fault/not-charging
         uint16_t raw_v = ((uint16_t)data[0] << 8) | data[1];
         uint16_t raw_a = ((uint16_t)data[2] << 8) | data[3];
-        elcon_voltage_V = raw_v * 0.1f;
-        elcon_current_A = raw_a * 0.1f;
+        elcon_voltage_deci_V = raw_v;
+        elcon_current_deci_A = raw_a;
         elcon_status    = data[4];
     }
 }
@@ -213,9 +217,12 @@ static void send_hvc_status(void)
     // [0-1] charger_voltage   uint16  0.01 V
     // [2-3] charger_current   uint16  0.01 A
     // [4]   charger_enabled   uint8   bool
-    // Elcon sends 0.1 V/A → multiply by 10 to get 0.01 V/A raw values
-    uint16_t raw_v = (uint16_t)(elcon_voltage_V * 10.0f);
-    uint16_t raw_a = (uint16_t)(elcon_current_A * 10.0f);
+    // Elcon raw units are 0.1 V/A; HVC raw units are 0.01 V/A.
+    // Multiply the raw values by 10, saturating the 16-bit HVC fields.
+    uint16_t raw_v = elcon_voltage_deci_V > UINT16_MAX / 10u
+                         ? UINT16_MAX : elcon_voltage_deci_V * 10u;
+    uint16_t raw_a = elcon_current_deci_A > UINT16_MAX / 10u
+                         ? UINT16_MAX : elcon_current_deci_A * 10u;
     uint8_t  enabled = (elcon_status == 0x00) ? 1 : 0;
 
     uint8_t payload[5] = {
