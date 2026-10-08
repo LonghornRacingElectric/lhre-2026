@@ -30,10 +30,18 @@ extern int rainbow;
 #define LHR_STATUS_ID     0x051         // us → HVC
 #define LHR_STATUS_PERIOD_S 0.1f        // 10 Hz
 
+// HVC commands are in 0.01 V / 0.01 A. Bound them independently of the HVC
+// firmware so a bad or mismatched command cannot exceed the new pack limits.
+#define MAX_CHARGE_VOLTAGE_CENTI_V 56000u
+#define MAX_CHARGE_CURRENT_CENTI_A 2000u
+#define HVC_COMMAND_TIMEOUT_MS 500u
+
 // ---- State from HVC command (0x050) ----------------------------------------
-static float    cmd_voltage_V  = 0.0f;
-static float    cmd_current_A  = 0.0f;
+static uint16_t cmd_voltage_cV = 0;
+static uint16_t cmd_current_cA = 0;
 static bool     cmd_enable     = false;
+static bool     cmd_seen       = false;
+static uint32_t cmd_last_rx_ms = 0;
 static uint8_t  cmd_imd_led    = 0;
 static uint8_t  cmd_bms_led    = 0;
 
@@ -98,7 +106,8 @@ static void recv_hvc_command(void)
 
     while (HAL_CAN_GetRxFifoFillLevel(hvc_bus, CAN_RX_FIFO1) > 0) {
         if (HAL_CAN_GetRxMessage(hvc_bus, CAN_RX_FIFO1, &hdr, data) != HAL_OK) continue;
-        if (hdr.StdId != LHR_HVC_CMD_ID) continue;
+        if (hdr.IDE != CAN_ID_STD || hdr.RTR != CAN_RTR_DATA ||
+            hdr.StdId != LHR_HVC_CMD_ID || hdr.DLC < 7) continue;
 
         // 0x050 packet (little-endian, 0.01 V / 0.01 A — matches pack_hvc_charger_command):
         // [0-1] max_charge_voltage   uint16  0.01 V
@@ -108,17 +117,31 @@ static void recv_hvc_command(void)
         // [6]   charger_enable       uint8   bool
         uint16_t raw_v = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
         uint16_t raw_a = (uint16_t)data[2] | ((uint16_t)data[3] << 8);
-        cmd_voltage_V = raw_v * 0.01f;
-        cmd_current_A = raw_a * 0.01f;
+        cmd_voltage_cV = raw_v > MAX_CHARGE_VOLTAGE_CENTI_V
+                             ? MAX_CHARGE_VOLTAGE_CENTI_V : raw_v;
+        cmd_current_cA = raw_a > MAX_CHARGE_CURRENT_CENTI_A
+                             ? MAX_CHARGE_CURRENT_CENTI_A : raw_a;
         cmd_imd_led   = data[4];
         cmd_bms_led   = data[5];
         cmd_enable    = data[6] != 0;
+        cmd_last_rx_ms = HAL_GetTick();
+        cmd_seen = true;
 
         // Mirror HVC-commanded LED states to the local error flags so that
         // main.c keeps the IMD / BMS indicator LEDs in sync with the HVC.
         imdError = cmd_imd_led;
         bmsError = cmd_bms_led;
     }
+}
+
+static bool charge_command_active(void)
+{
+    if (!cmd_seen || !cmd_enable) return false;
+    if ((uint32_t)(HAL_GetTick() - cmd_last_rx_ms) > HVC_COMMAND_TIMEOUT_MS) {
+        cmd_enable = false; // A fresh enable packet is required to restart.
+        return false;
+    }
+    return cmd_voltage_cV >= 10u && cmd_current_cA >= 10u;
 }
 
 
@@ -152,16 +175,18 @@ static void send_elcon_command(void)
     uint32_t mailbox;
 
     // Elcon command (0x1806E5F4): big-endian, 0.1 V / 0.1 A
-    // HVC sends 0.01 V/A, Elcon wants 0.1 V/A → divide raw by 10
-    uint16_t raw_v = (uint16_t)(cmd_voltage_V / 0.1f);
-    uint16_t raw_a = (uint16_t)(cmd_current_A / 0.1f);
+    // HVC sends 0.01 V/A, Elcon wants 0.1 V/A → divide raw by 10.
+    // A stale or disabled command sends zero limits and an explicit stop.
+    bool enabled = charge_command_active();
+    uint16_t raw_v = enabled ? cmd_voltage_cV / 10u : 0u;
+    uint16_t raw_a = enabled ? cmd_current_cA / 10u : 0u;
 
     uint8_t cmd[8] = {
         (raw_v >> 8) & 0xFF,
          raw_v       & 0xFF,
         (raw_a >> 8) & 0xFF,
          raw_a       & 0xFF,
-        cmd_enable ? 0x00 : 0x01,  // 0x00 = charge, 0x01 = stop
+        enabled ? 0x00 : 0x01,  // 0x00 = charge, 0x01 = stop
         0x00, 0x00, 0x00,
     };
 
@@ -237,4 +262,4 @@ void charging_periodic(float dt)
 
 bool getBmsError(void) { return bmsError != 0; }
 bool getImdError(void) { return imdError != 0; }
-bool getEnabled() { return cmd_enable; }
+bool getEnabled() { return charge_command_active(); }

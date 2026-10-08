@@ -23,11 +23,9 @@ extern "C" {
 /**
  * @brief Run one charging control iteration (call at 10 Hz from HVC_STATE_CHARGING).
  *
- * Computes a voltage setpoint that tapers from the full 546 V pack limit down
- * to the actual measured pack voltage as the highest cell approaches 4.2 V,
- * giving the charger a smooth entry into CV mode.  Charge current is also
- * reduced proportionally to cell-voltage spread so active balancing can keep
- * pace with the incoming energy.
+ * Commands a fixed pack voltage ceiling and tapers the current ceiling as the
+ * highest cell approaches its voltage limit. Disabling charging requests zero
+ * current and an explicit charger stop.
  */
 void hvc_control_charging(bool enable);
 
