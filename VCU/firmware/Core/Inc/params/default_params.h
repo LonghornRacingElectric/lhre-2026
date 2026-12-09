@@ -42,19 +42,19 @@
         .brake_light_max_pct         = 0.30f, \
     }, \
     .torque_map = { \
-        .power_limit_torque = { \
-          /* rpm=    0 */ 210.0f, \
-          /* rpm=  600 */ 210.0f, \
-          /* rpm= 1200 */ 210.0f, \
-          /* rpm= 1800 */ 210.0f, \
-          /* rpm= 2400 */ 210.0f, \
-          /* rpm= 3000 */ 192.0f, \
-          /* rpm= 3600 */ 166.0f, \
-          /* rpm= 4200 */ 145.0f, \
-          /* rpm= 4800 */ 129.0f, \
-          /* rpm= 5400 */ 115.0f, \
-          /* rpm= 6000 */ 103.0f, \
-        }, \
+.power_limit_torque = { \
+  /* rpm=    0 */ 105.0f, \
+  /* rpm=  600 */ 105.0f, \
+  /* rpm= 1200 */ 105.0f, \
+  /* rpm= 1800 */ 105.0f, \
+  /* rpm= 2400 */ 105.0f, \
+  /* rpm= 3000 */  96.0f, \
+  /* rpm= 3600 */  83.0f, \
+  /* rpm= 4200 */  72.5f, \
+  /* rpm= 4800 */  64.5f, \
+  /* rpm= 5400 */  57.5f, \
+  /* rpm= 6000 */  51.5f, \
+}, \
         .pedal_map = { \
           /* apps= 0.0 */ 0.00f, \
           /* apps= 0.1 */ 0.10f, \
@@ -68,7 +68,7 @@
           /* apps= 0.9 */ 0.90f, \
           /* apps= 1.0 */ 1.00f, \
         }, \
-        .pedal_curve_exponent    = 1.5f, \
+        .pedal_curve_exponent    = 1.0f, \
         .low_cell_derate_start_v = 3.2f, \
         .low_cell_cutoff_v       = 2.8f, \
     }, \
