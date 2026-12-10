@@ -15,6 +15,7 @@
 #include "hvc_bms.h"
 #include "hvc_faults.h"
 #include "can.h"
+#include "gpio.h"
 
 /* ---- Pack geometry --------------------------------------------------------*/
 #define NUM_SERIES_CELLS     130
@@ -43,16 +44,12 @@ static inline float clampf(float v, float lo, float hi) {
 
 void hvc_control_charging(bool enable) {
     float max_cell   = bms_get_max_voltage();
-    float min_cell   = bms_get_min_voltage();
-    float pack_v     = bms_get_pack_voltage();
-    float cell_delta = max_cell - min_cell;
-
-    // CV taper ---------------------------------------------------------------
+    // Taper the current ceiling as the highest cell approaches its limit.
     float t = clampf(
         (CELL_MAX_V - max_cell) / (CELL_MAX_V - CELL_CV_START_V),
         0.0f, 1.0f);
-    float commanded_v = MAX_PACK_VOLTAGE_V;// + t * (pack_v - MAX_PACK_VOLTAGE_V);
-    float commanded_a = MAX_CHARGE_CURRENT_A * t;
+    float commanded_v = MAX_PACK_VOLTAGE_V;
+    float commanded_a = enable ? MAX_CHARGE_CURRENT_A * t : 0.0f;
 
     // LED / fault states for the charger -------------------------------------
     bool bms_led = get_latched_faults() != 0;

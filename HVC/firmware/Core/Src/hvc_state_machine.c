@@ -55,6 +55,7 @@ void update_state_machine(bool any_faults) {
     
     // Check for faults - immediately return to NOT_ENERGIZED if fault detected
     if (any_faults) {
+        hvc_control_charging(false);
         set_positive_contactor(false);
         current_state = HVC_STATE_NOT_ENERGIZED;
         return;
@@ -212,5 +213,4 @@ const char* get_state_name(hvc_state_t state) {
     
     return debounced_state;
 }
-
 

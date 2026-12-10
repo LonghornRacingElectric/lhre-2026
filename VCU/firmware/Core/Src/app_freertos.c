@@ -43,6 +43,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <math.h>
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -80,6 +81,9 @@ const osThreadAttr_t controlTask_attributes = {
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define SELECTED_PARAMS endurance_params
+#define USB_READY_FLAG 1u
+/* Steering diagnostics at approximately 10 Hz. */
+#define VCU_DEBUG_PERIOD_MS 100u
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -91,14 +95,18 @@ const osThreadAttr_t controlTask_attributes = {
 #define STEERING_SENSOR_SUPPLY_V 4.64f
 #define STEERING_SENSOR_MIN_RATIO 0.10f
 #define STEERING_SENSOR_MAX_RATIO 0.90f
-#define STEERING_SENSOR_ANGLE_RANGE_DEG 360.0f
-#define STEERING_SENSOR_ANGLE_OFFSET_DEG 0.0f
+// Measured using the previous steering mapping with the wheels centered.
+#define STEERING_CENTER_READING_DEG (-122.5f)
+// Vehicle convention: left negative, right positive.
+#define STEERING_DIRECTION_SIGN (-1.0f)
 #define CONTROL_LOOP_PERIOD_MS 3u
 
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
+
+extern USBD_HandleTypeDef hUsbDeviceFS;
 
 static vcu_parameters_t s_params;
 static vcu_model_context_t ctx = {0};
@@ -117,6 +125,7 @@ const osThreadAttr_t defaultTask_attributes = {
 // Function prototypes
 void StartSystemTask(void *argument);
 void StartControlTask(void *argument);
+static uint8_t VCU_DebugTransmit(uint8_t *data, uint16_t length);
 static float steering_adc_to_sensor_voltage(float adc_voltage_v);
 static float steering_sensor_voltage_to_percent(float sensor_voltage_v);
 static float steering_sensor_voltage_to_angle_deg(float sensor_voltage_v);
@@ -199,6 +208,8 @@ void StartDefaultTask(void *argument) {
   /* init code for USB_Device */
   MX_USB_Device_Init();
   /* USER CODE BEGIN StartDefaultTask */
+  // Keep CubeMX-generated USB initialization here as the sole owner.
+  osThreadFlagsSet(systemTaskHandle, USB_READY_FLAG);
   /* Infinite loop */
   for (;;) {
     osDelay(10000);
@@ -218,13 +229,19 @@ static float steering_adc_to_sensor_voltage(float adc_voltage_v) {
 // 48% (rightmost) to 114% (leftmost)
 
 static float steering_sensor_voltage_to_angle_deg(float sensor_voltage_v) {
-  // Assumes the PIHER sensor output is ratiometric from 10% to 90% of the
-  // 4.64 V supply across a 360 degree sweep.
   float angle_pct = steering_sensor_voltage_to_percent(sensor_voltage_v);
-  float raw_angle_deg = (angle_pct * STEERING_SENSOR_ANGLE_RANGE_DEG) -
-         (0.5f * STEERING_SENSOR_ANGLE_RANGE_DEG);
-  float adjusted_angle_deg = raw_angle_deg + STEERING_SENSOR_ANGLE_OFFSET_DEG;
-  return adjusted_angle_deg;
+  // Preserve the existing sensor scale, then center and reverse its direction.
+  float sensor_angle_deg = ((angle_pct - 0.02f) / 0.62f - 0.5f) * 230.0f + 7.0f;
+  float angle_deg = STEERING_DIRECTION_SIGN *
+                    (sensor_angle_deg - STEERING_CENTER_READING_DEG);
+  // Wrap instead of clamp: e.g. -240 degrees is the same angle as +120.
+  angle_deg = fmodf(angle_deg, 360.0f);
+  if (angle_deg > 180.0f) {
+    angle_deg -= 360.0f;
+  } else if (angle_deg < -180.0f) {
+    angle_deg += 360.0f;
+  }
+  return angle_deg;
 }
 
 static float steering_sensor_voltage_to_percent(float sensor_voltage_v) {
@@ -241,12 +258,37 @@ static float steering_sensor_voltage_to_percent(float sensor_voltage_v) {
   return pct;
 }
 
-// SystemTask: one-time initialization (USB, logging, DFU, ADC DMA, CAN) -----
-void StartSystemTask(void *argument) {
-  // USB + logging
-  MX_USB_Device_Init();
+/* Called only by the logger task. USB keeps the pointer until completion,
+ * so copy into a private buffer only when the previous transfer is finished.
+ * Mask RTOS-safe interrupts briefly to exclude USB disconnect/reset callbacks
+ * between checking the CDC state and submitting the transfer. Never wait for
+ * enumeration or a busy endpoint; diagnostic messages may be dropped. */
+static uint8_t VCU_DebugTransmit(uint8_t *data, uint16_t length) {
+  static uint8_t tx_buffer[256];
+  uint8_t result = USBD_FAIL;
 
-  if (init_logging(CDC_Transmit_FS) == -1) {
+  if (length > sizeof(tx_buffer)) return USBD_FAIL;
+
+  taskENTER_CRITICAL();
+  USBD_CDC_HandleTypeDef *cdc = hUsbDeviceFS.pClassData;
+  if (hUsbDeviceFS.dev_state == USBD_STATE_CONFIGURED && cdc != NULL) {
+    if (cdc->TxState != 0u) {
+      result = USBD_BUSY;
+    } else {
+      memcpy(tx_buffer, data, length);
+      result = CDC_Transmit_FS(tx_buffer, length);
+    }
+  }
+  taskEXIT_CRITICAL();
+  return result;
+}
+
+// SystemTask: one-time initialization (logging, DFU, ADC DMA, CAN) -----
+void StartSystemTask(void *argument) {
+  // Wait for the default task to initialize USB before starting the logger.
+  osThreadFlagsWait(USB_READY_FLAG, osFlagsWaitAny, osWaitForever);
+
+  if (init_logging(VCU_DebugTransmit) == -1) {
     // If USB logging fails, stop LED thread so we notice
     osThreadTerminate(ledHandle);
   }
@@ -280,7 +322,7 @@ void StartSystemTask(void *argument) {
   }
 }
 
-// ControlTask: main 10ms loop (ADC -> model -> CAN -> logging) --------------
+// ControlTask: main 3ms loop (ADC -> model -> CAN -> logging) --------------
 void StartControlTask(void *argument) {
   // Let system init (USB, DFU, CAN, DMA) finish
   osDelay(pdMS_TO_TICKS(1000));
@@ -289,6 +331,9 @@ void StartControlTask(void *argument) {
 
   static uint32_t last_tick = 0;
   last_tick = osKernelGetTickCount();
+  uint32_t last_debug_tick = last_tick;
+  const uint32_t debug_ticks =
+      (osKernelGetTickFreq() * VCU_DEBUG_PERIOD_MS + 999u) / 1000u;
 
   vcu_inputs_t in = {0};
   vcu_outputs_t out = {0};
@@ -324,8 +369,10 @@ void StartControlTask(void *argument) {
     // Optional: small delay to let conversions complete before we read
     // osDelay(1);
 
-    HAL_ADC_Start(&hadc1);
-    if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK) {
+    bool steering_valid = HAL_ADC_Start(&hadc1) == HAL_OK;
+    steering_valid = steering_valid &&
+                     HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK;
+    if (steering_valid) {
       adc1_val = HAL_ADC_GetValue(&hadc1);
     }
     HAL_ADC_Stop(&hadc1);
@@ -336,9 +383,8 @@ void StartControlTask(void *argument) {
         steering_adc_to_sensor_voltage(steering_adc_voltage_v);
     steering_angle_pct =
         steering_sensor_voltage_to_percent(steering_sensor_voltage_v);
-    // steering_angle_deg =
-    //     steering_sensor_voltage_to_angle_deg(steering_sensor_voltage_v);
-    steering_angle_deg = ((steering_angle_pct - 0.02f) / 0.62f - 0.5f) * 230.0f + 7.0f;  // TODO chud temp tuning
+    steering_angle_deg =
+        steering_sensor_voltage_to_angle_deg(steering_sensor_voltage_v);
 
     // Read pedal sensors from DMA buffers
     in.apps1_raw = ((float)adc3_dma_buf[1] * ADC_APPS_SCALE_V) / ADC_MAX_VAL;
@@ -381,20 +427,18 @@ void StartControlTask(void *argument) {
     vcu_can_set_steering_angle_deg(steering_angle_deg);
     vcu_can_set_event_mode(s_params.event_mode);
 
-
-    
-    // log_printf(LOG_INFO,
-    //            "\nAPPS1_RAW:%.3f APPS1_PCT:%.3f\nAPPS2_RAW:%.3f "
-    //            "APPS2_PCT:%.3f\nAPPS: %.3f\n\n",
-    //            (double)in.apps1_raw, (double)out.apps1_travel,
-    //            (double)in.apps2_raw, (double)out.apps2_travel,
-    //            (double)out.accel_pedal_travel);
-
-    uint32_t post_faults = vcu_can_get_inverter_post_faults();
-    uint32_t run_faults  = vcu_can_get_inverter_run_faults();
-    if (post_faults || run_faults) {
-      log_printf(LOG_ERROR, "[INV] POST_FAULTS:0x%08lX RUN_FAULTS:0x%08lX\n",
-                 post_faults, run_faults);
+    // One bounded, nonblocking steering log per period. The logger adds CRLF.
+    uint32_t debug_now = osKernelGetTickCount();
+    if ((uint32_t)(debug_now - last_debug_tick) >= debug_ticks) {
+      last_debug_tick = debug_now;
+      log_printf(LOG_INFO,
+                 "STEER adc=%lu valid=%u adc_V=%.4g sensor_V=%.4g "
+                 "sensor_pct=%.4g angle_deg=%.4g",
+                 (unsigned long)adc1_val, (unsigned)steering_valid,
+                 (double)steering_adc_voltage_v,
+                 (double)steering_sensor_voltage_v,
+                 (double)(100.0f * steering_angle_pct),
+                 (double)steering_angle_deg);
     }
 
     // 3 ms control loop (333 Hz)
